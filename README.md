@@ -152,6 +152,12 @@ varje schemaändring i en geodatabas ungefär lika lång tid oavsett storlek, up
 så att lägga till fälten ett i taget direkt på servern tog 13 minuter. Nu tar samma steg
 ungefär 20 s, eller ungefär 50 s när en befintlig featureklass skrivs över.
 
+En geodatabas rekommenderas. En shapefile byggs också först i en lokal geodatabas och skrivs
+sedan med Export Features, som ArcGIS gör vid export till shapefile: fältnamnen kortas till 10
+tecken, ett saknat textvärde blir ett blanksteg och ett saknat tal blir 0 (en shapefile har inga
+tomma värden i sådana fält), saknade datum förblir tomma, och text längre än 254 byte kortas.
+Verktyget varnar för varje fält där text kortades.
+
 ## Licens
 
 Data från SOS omfattas av SLU Artdatabankens villkor. Se

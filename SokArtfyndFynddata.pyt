@@ -1658,32 +1658,40 @@ def _build_feature_class(out_fc, observations, out_sr, messages):
     dit i ett enda steg. På en filserver kostar varje geobehandlingsanrop mot
     geodatabasen ungefär lika mycket oavsett storlek (uppmätt 16-27 s för
     CreateFeatureclass, AddField och Delete), så 57 AddField tog 13 minuter medan
-    ExportFeatures av den färdiga featureklassen tar ett av dessa anrop."""
+    ExportFeatures av den färdiga featureklassen tar ett av dessa anrop.
+
+    En shapefile byggs alltid i en lokal geodatabas och skrivs med
+    ExportFeatures. Shapefiles saknar null i text- och talfält, och en
+    InsertCursor avvisar None där ("The field is not nullable"), medan
+    ExportFeatures gör som ArcGIS alltid gör vid export till shapefile: tom
+    text blir ett blanksteg, tomt tal 0 och tomt datum förblir tomt."""
     workspace = os.path.dirname(out_fc)
 
     if not workspace or not arcpy.Exists(workspace):
         raise ValueError("Arbetsytan '{}' finns inte.".format(workspace))
 
-    if not _is_network_path(workspace):
+    is_shapefile = os.path.basename(out_fc).lower().endswith(".shp")
+    remote = _is_network_path(workspace)
+    if not remote and not is_shapefile:
         if arcpy.Exists(out_fc):
             arcpy.management.Delete(out_fc)
         return _write_points(out_fc, observations, out_sr, messages)
 
-    name = os.path.basename(out_fc)
-    is_shapefile = name.lower().endswith(".shp")
+    gdb, cleanup = _local_scratch_gdb()
+    staged = os.path.join(gdb, "fynddata_" + uuid.uuid4().hex[:12])
+    if remote:
+        _log(messages, "Utdata ligger på en nätverksresurs. Bygger featureklassen lokalt "
+                       "i {} och kopierar den sedan dit.".format(gdb))
     if is_shapefile:
-        cleanup = tempfile.mkdtemp(prefix="fynddata_")
-        staged = os.path.join(cleanup, name)
-    else:
-        gdb, cleanup = _local_scratch_gdb()
-        staged = os.path.join(gdb, "fynddata_" + uuid.uuid4().hex[:12])
-    _log(messages, "Utdata ligger på en nätverksresurs. Bygger featureklassen lokalt "
-                   "i {} och kopierar den sedan dit.".format(os.path.dirname(staged)))
+        _log(messages, "Shapefiles saknar tomma värden: tom text skrivs som ett blanksteg och "
+                       "tomma tal som 0, som när ArcGIS exporterar till shapefile. Tomma datum "
+                       "förblir tomma.")
     try:
-        written = _write_points(staged, observations, out_sr, messages)
+        written = _write_points(staged, observations, out_sr, messages,
+                                shapefile_names=is_shapefile)
 
-        arcpy.SetProgressor("default", "Kopierar featureklassen till nätverksresursen...")
-        _log(messages, "Kopierar {} punkter till {}".format(written, out_fc))
+        arcpy.SetProgressor("default", "Skriver featureklassen till {}...".format(out_fc))
+        _log(messages, "Skriver {} punkter till {}".format(written, out_fc))
         started = time.time()
         if arcpy.Exists(out_fc):
             arcpy.management.Delete(out_fc)
@@ -1691,14 +1699,14 @@ def _build_feature_class(out_fc, observations, out_sr, messages):
         # klippande från miljöinställningarna, lika lite som utan kopieringen.
         with arcpy.EnvManager(outputCoordinateSystem=out_sr, extent="MAXOF"):
             arcpy.conversion.ExportFeatures(staged, out_fc)
-        _log(messages, "  Kopierat på {:.0f} s.".format(time.time() - started))
+        _log(messages, "  Skrivet på {:.0f} s.".format(time.time() - started))
     finally:
         try:
             arcpy.management.Delete(staged)
-            if cleanup and not is_shapefile:
+            if cleanup:
                 # En egen temp-geodatabas tas bort genom arcpy, som håller den
                 # öppen; rmtree ensamt lämnar en tom .gdb-mapp efter sig.
-                arcpy.management.Delete(os.path.dirname(staged))
+                arcpy.management.Delete(gdb)
         except Exception:
             pass
         if cleanup:
@@ -1706,8 +1714,13 @@ def _build_feature_class(out_fc, observations, out_sr, messages):
     return written
 
 
-def _write_points(out_fc, observations, out_sr, messages):
-    """Skapa punktfeatureklassen out_fc med alla fält och skriv observationerna."""
+def _write_points(out_fc, observations, out_sr, messages, shapefile_names=False):
+    """Skapa punktfeatureklassen out_fc med alla fält och skriv observationerna.
+
+    shapefile_names: fältnamnen kortas till shapefilens 10 tecken redan här,
+    så att de blir desamma som förut när featureklassen exporteras. Textfälten
+    behåller full längd: ExportFeatures kortar värden över shapefilens 254 byte
+    utan att säga något (uppmätt), så de räknas här och rapporteras."""
     workspace = os.path.dirname(out_fc)
     name = os.path.basename(out_fc)
     arcpy.SetProgressor("default", "Skapar featureklass med {} fält...".format(len(FIELD_MAP)))
@@ -1715,13 +1728,11 @@ def _write_points(out_fc, observations, out_sr, messages):
                                         spatial_reference=out_sr)
 
     # Alla fält i ett anrop: AddField per fält är en schemaändring var.
-    is_shapefile = name.lower().endswith(".shp")
     field_names = []
     descriptions = []
     for _, field, field_type, length, alias in FIELD_MAP:
-        if is_shapefile:
+        if shapefile_names:
             field = field[:10]
-            length = min(length, 254) if length else length
         descriptions.append([field, field_type, alias, length or ""])
         field_names.append(field)
     arcpy.management.AddFields(out_fc, descriptions)
@@ -1731,6 +1742,7 @@ def _write_points(out_fc, observations, out_sr, messages):
 
     written = 0
     skipped = 0
+    too_long = {}          # fältnamn -> antal värden över 254 byte (bara shapefile)
     arcpy.SetProgressor("step", "Skriver poster...", 0, len(observations), 1)
 
     with arcpy.da.InsertCursor(out_fc, ["SHAPE@"] + field_names) as cursor:
@@ -1746,8 +1758,12 @@ def _write_points(out_fc, observations, out_sr, messages):
                 point = point.projectAs(out_sr)
 
             row = [point]
-            for path, _, field_type, _, _ in FIELD_MAP:
-                row.append(_coerce(_get_nested(observation, path), field_type))
+            for (path, _, field_type, _, _), field in zip(FIELD_MAP, field_names):
+                value = _coerce(_get_nested(observation, path), field_type)
+                if shapefile_names and isinstance(value, str) and \
+                        len(value.encode("utf-8")) > 254:
+                    too_long[field] = too_long.get(field, 0) + 1
+                row.append(value)
             cursor.insertRow(row)
             written += 1
 
@@ -1759,6 +1775,11 @@ def _write_points(out_fc, observations, out_sr, messages):
     if skipped:
         _warn(messages,
               "{} observationer saknade koordinater och hoppades över.".format(skipped))
+    if too_long:
+        _warn(messages,
+              "En shapefile rymmer högst 254 byte per textvärde, och längre värden kortas: "
+              "{}. Välj en geodatabas för att behålla hela texten.".format(", ".join(
+                  "{} i {}".format(n, f) for f, n in sorted(too_long.items()))))
     return written
 
 
