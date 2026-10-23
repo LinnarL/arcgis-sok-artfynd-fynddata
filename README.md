@@ -145,6 +145,13 @@ status, direktivbilagor och länk till fyndet. Punkterna byggs från fyndets WGS
 projiceras till det valda koordinatsystemet. Fynd utan koordinat hoppas över, och antalet
 rapporteras som en varning.
 
+Ligger utdata på en nätverksresurs (UNC-sökväg eller mappad nätverksenhet) byggs
+featureklassen först lokalt, i `scratchGDB` eller i en temporär geodatabas om Scratch
+Workspace också ligger på nätverket, och kopieras sedan dit i ett steg. På en filserver kostar
+varje schemaändring i en geodatabas ungefär lika lång tid oavsett storlek, uppmätt 16-27 s,
+så att lägga till fälten ett i taget direkt på servern tog 13 minuter. Nu tar samma steg
+ungefär 20 s, eller ungefär 50 s när en befintlig featureklass skrivs över.
+
 ## Licens
 
 Data från SOS omfattas av SLU Artdatabankens villkor. Se

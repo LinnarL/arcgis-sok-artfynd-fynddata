@@ -35,6 +35,8 @@ import arcpy
 import datetime
 import json
 import os
+import shutil
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -1618,29 +1620,111 @@ def _coerce(value, field_type):
     return text if text != "" else None
 
 
+def _is_network_path(path):
+    """Sant om sökvägen ligger på en nätverksresurs (UNC eller mappad nätverksenhet)."""
+    norm = (path or "").replace("/", "\\")
+    if norm.startswith("\\\\"):
+        return True
+    drive = os.path.splitdrive(norm)[0]
+    if len(drive) == 2 and drive[1] == ":":
+        try:
+            import ctypes
+            return ctypes.windll.kernel32.GetDriveTypeW(drive + "\\") == 4   # DRIVE_REMOTE
+        except Exception:
+            return False
+    return False
+
+
+def _local_scratch_gdb():
+    """Lokal geodatabas att bygga utdata i, och en mapp att ta bort efteråt (eller None).
+
+    arcpy.env.scratchGDB följer miljön Scratch Workspace. Pekar den på en
+    nätverksresurs, eller saknas den, skapas en egen geodatabas i temp."""
+    try:
+        gdb = arcpy.env.scratchGDB
+    except Exception:
+        gdb = None
+    if gdb and not _is_network_path(gdb) and arcpy.Exists(gdb):
+        return gdb, None
+    folder = tempfile.mkdtemp(prefix="fynddata_")
+    arcpy.management.CreateFileGDB(folder, "scratch.gdb")
+    return os.path.join(folder, "scratch.gdb"), folder
+
+
 def _build_feature_class(out_fc, observations, out_sr, messages):
-    """Skapa featureklassen och skriv in observationerna."""
+    """Skapa featureklassen och skriv in observationerna.
+
+    Ligger utdata på en nätverksresurs byggs featureklassen lokalt och kopieras
+    dit i ett enda steg. På en filserver kostar varje geobehandlingsanrop mot
+    geodatabasen ungefär lika mycket oavsett storlek (uppmätt 16-27 s för
+    CreateFeatureclass, AddField och Delete), så 57 AddField tog 13 minuter medan
+    ExportFeatures av den färdiga featureklassen tar ett av dessa anrop."""
     workspace = os.path.dirname(out_fc)
-    name = os.path.basename(out_fc)
 
     if not workspace or not arcpy.Exists(workspace):
         raise ValueError("Arbetsytan '{}' finns inte.".format(workspace))
 
-    if arcpy.Exists(out_fc):
-        arcpy.management.Delete(out_fc)
+    if not _is_network_path(workspace):
+        if arcpy.Exists(out_fc):
+            arcpy.management.Delete(out_fc)
+        return _write_points(out_fc, observations, out_sr, messages)
 
+    name = os.path.basename(out_fc)
+    is_shapefile = name.lower().endswith(".shp")
+    if is_shapefile:
+        cleanup = tempfile.mkdtemp(prefix="fynddata_")
+        staged = os.path.join(cleanup, name)
+    else:
+        gdb, cleanup = _local_scratch_gdb()
+        staged = os.path.join(gdb, "fynddata_" + uuid.uuid4().hex[:12])
+    _log(messages, "Utdata ligger på en nätverksresurs. Bygger featureklassen lokalt "
+                   "i {} och kopierar den sedan dit.".format(os.path.dirname(staged)))
+    try:
+        written = _write_points(staged, observations, out_sr, messages)
+
+        arcpy.SetProgressor("default", "Kopierar featureklassen till nätverksresursen...")
+        _log(messages, "Kopierar {} punkter till {}".format(written, out_fc))
+        started = time.time()
+        if arcpy.Exists(out_fc):
+            arcpy.management.Delete(out_fc)
+        # Kopian ska vara exakt det som byggdes: inget omprojicerande eller
+        # klippande från miljöinställningarna, lika lite som utan kopieringen.
+        with arcpy.EnvManager(outputCoordinateSystem=out_sr, extent="MAXOF"):
+            arcpy.conversion.ExportFeatures(staged, out_fc)
+        _log(messages, "  Kopierat på {:.0f} s.".format(time.time() - started))
+    finally:
+        try:
+            arcpy.management.Delete(staged)
+            if cleanup and not is_shapefile:
+                # En egen temp-geodatabas tas bort genom arcpy, som håller den
+                # öppen; rmtree ensamt lämnar en tom .gdb-mapp efter sig.
+                arcpy.management.Delete(os.path.dirname(staged))
+        except Exception:
+            pass
+        if cleanup:
+            shutil.rmtree(cleanup, ignore_errors=True)
+    return written
+
+
+def _write_points(out_fc, observations, out_sr, messages):
+    """Skapa punktfeatureklassen out_fc med alla fält och skriv observationerna."""
+    workspace = os.path.dirname(out_fc)
+    name = os.path.basename(out_fc)
+    arcpy.SetProgressor("default", "Skapar featureklass med {} fält...".format(len(FIELD_MAP)))
     arcpy.management.CreateFeatureclass(workspace, name, "POINT",
                                         spatial_reference=out_sr)
 
+    # Alla fält i ett anrop: AddField per fält är en schemaändring var.
     is_shapefile = name.lower().endswith(".shp")
     field_names = []
+    descriptions = []
     for _, field, field_type, length, alias in FIELD_MAP:
         if is_shapefile:
             field = field[:10]
             length = min(length, 254) if length else length
-        arcpy.management.AddField(out_fc, field, field_type,
-                                  field_length=length, field_alias=alias)
+        descriptions.append([field, field_type, alias, length or ""])
         field_names.append(field)
+    arcpy.management.AddFields(out_fc, descriptions)
 
     wgs84 = arcpy.SpatialReference(WGS84)
     same_sr = out_sr.factoryCode == WGS84
