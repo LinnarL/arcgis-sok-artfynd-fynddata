@@ -11,6 +11,10 @@ API      : https://api.artdatabanken.se/species-observation-system/v1
 Nyckel   : https://api-portal.artdatabanken.se/ (Ocp-Apim-Subscription-Key)
 Filter   : SearchFilterDto i https://github.com/biodiversitydata-se/SOS
 
+Artnamn i taxonrutan slås upp i Dyntaxa Taxon Service
+(https://api.artdatabanken.se/taxonservice/v1, GET /taxa/search och
+/taxa/{id}/parentids) med samma nyckel; SOS-nyckeln fungerar där.
+
 Endpoints som används (verifierade mot v1 2026-08-25):
     POST /Observations/Count           - antal träffar, för progressorn
     POST /Observations/SearchByCursor  - hämtar alla poster, ?cursor=<nextCursor>
@@ -33,8 +37,10 @@ Begränsningar i det publika API:et:
 
 import arcpy
 import datetime
+import difflib
 import json
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -49,6 +55,12 @@ from xml.sax.saxutils import escape
 # =============================================================================
 
 API_BASE = "https://api.artdatabanken.se/species-observation-system/v1"
+# Artnamn slås upp här med samma nyckel; SOS-nyckeln gäller också Dyntaxa.
+DYNTAXA_API = "https://api.artdatabanken.se/taxonservice/v1"
+DYNTAXA_PAGE_SIZE = 100
+DYNTAXA_MAX_PAGES = 3
+DYNTAXA_MIN_SIMILARITY = 85     # procent, för närmaste träff när namnet inte finns exakt
+DYNTAXA_AMBIGUITY_MARGIN = 0.02 # närmaste träff får inte ha ett annat taxon så här nära
 
 TAKE = 1000                 # API:ets maxvärde per anrop
 HTTP_RETRIES = 4
@@ -729,13 +741,18 @@ TOOLTIPS = {
             "Sökningen körs ändå."
         ),
         "taxon_ids": (
-            "Dyntaxa-id för de taxa som ska sökas, till exempel 100024 för utter. "
-            "Flera id avgränsas med komma, semikolon, blanksteg eller radbrytning. "
-            "Tomt betyder alla taxa."
+            "Taxa som ska sökas, som artnamn eller Dyntaxa-id, gärna blandat: till "
+            "exempel utter, Lutra lutra eller 100077. Avgränsa med komma, semikolon "
+            "eller radbrytning (en kolumn från Excel går att klistra in). Svenska och "
+            "vetenskapliga namn och synonymer fungerar, med eller utan auktor; namn på "
+            "sp. ger släktet. Namnen slås upp i Dyntaxa när verktyget körs och varje "
+            "träff skrivs i loggen. Stavas ett namn fel används närmaste träff om den "
+            "är minst 85 % lik och ingen annan är lika nära, med en varning. Ett namn "
+            "som inte kan matchas stoppar körningen. Tomt betyder alla taxa."
         ),
         "include_underlying": (
             "Ta med alla taxa under de angivna, till exempel alla arter i ett släkte. "
-            "Förvalt är ja. Gäller bara när taxon-id är angivna."
+            "Förvalt är ja. Gäller bara när taxa är angivna."
         ),
         "only_species": (
             "Ta bara med fynd bestämda till art. Fynd bestämda till släkte, "
@@ -751,8 +768,8 @@ TOOLTIPS = {
             "Artlistornas roll."
         ),
         "taxon_list_operator": (
-            "Komplettera (Merge) lägger artlistornas taxa till de angivna taxon-id. "
-            "Begränsa (Filter) behåller bara de angivna taxon-id som också finns på "
+            "Komplettera (Merge) lägger artlistornas taxa till de angivna taxa. "
+            "Begränsa (Filter) behåller bara de angivna taxa som också finns på "
             "någon av listorna."
         ),
         "only_invasive": "Ta bara med taxa som räknas som främmande i Sverige.",
@@ -1035,7 +1052,7 @@ def _headers(api_key):
     }
 
 
-def _request(url, api_key, body=None, timeout=HTTP_TIMEOUT):
+def _request(url, api_key, body=None, timeout=HTTP_TIMEOUT, what="SOS API"):
     """GET om body är None, annars POST. Gör om vid tillfälliga fel."""
     data = None if body is None else json.dumps(body).encode("utf-8")
     last = None
@@ -1058,7 +1075,7 @@ def _request(url, api_key, body=None, timeout=HTTP_TIMEOUT):
             time.sleep(2 ** attempt)
 
     raise ValueError(
-        "Anropet till SOS API misslyckades efter {} försök: {}".format(HTTP_RETRIES, last)
+        "Anropet till {} misslyckades efter {} försök: {}".format(what, HTTP_RETRIES, last)
     )
 
 
@@ -1079,6 +1096,202 @@ def _http_message(exc):
     if exc.code == 404:
         return "Ändpunkten hittades inte (404). API:et kan ha ändrats: {}".format(exc.url)
     return "SOS API svarade {} {}. {}".format(exc.code, exc.reason, body)
+
+
+# =============================================================================
+# Hjälpfunktioner: artnamn till taxon-id via Dyntaxa
+# =============================================================================
+# Samma regler som i Flagga arter från Dyntaxa. Namnet jämförs utan hänsyn till
+# versaler med alla namn (svenska, vetenskapliga, synonymer) på accepterade taxa;
+# finns inget exakt namn används närmaste träff, rankad med difflib.
+
+_AUTHOR = re.compile(r"^([A-Z][a-z-]+ [a-z-]+)( [A-Z(].*| \w+\.)$")
+_ID_TOKEN = re.compile(r"^\d+(?:\s+\d+)*$")
+
+
+class NoMatch(Exception):
+    """Ett namn som inte kan matchas."""
+
+
+def _clean_name(name):
+    """Namnet utan cf., frågetecken, avslutande sp./spp. och auktor."""
+    s = re.sub(r"\b(?:cf|aff)\.", " ", str(name), flags=re.I).replace("?", " ")
+    s = re.sub(r"\s+spp?\.?$", "", " ".join(s.split()), flags=re.I)
+    return _AUTHOR.sub(r"\1", s).strip()
+
+
+def _fold(text):
+    return text.strip().lower().replace("é", "e").replace("×", "x")
+
+
+def _recommended(t, category):
+    return next((n["name"] for n in t["names"]
+                 if n["category"]["value"] == category and n["isRecommended"]), "")
+
+
+def _taxon_label(t):
+    vet, sv = _recommended(t, "ScientificName"), _recommended(t, "SwedishName")
+    return "{} ({})".format(vet, sv) if vet and sv else (vet or sv or str(t["taxonId"]))
+
+
+class Dyntaxa:
+    """Slår upp artnamn i Dyntaxa. SOS-nyckeln fungerar också mot Dyntaxa."""
+
+    def __init__(self, api_key):
+        self.api_key = api_key
+        self.min_similarity = DYNTAXA_MIN_SIMILARITY / 100.0
+        self._search_memo = {}
+        self._parents_memo = {}
+
+    def _search(self, text, page=1):
+        k = (text, page)
+        if k not in self._search_memo:
+            url = DYNTAXA_API + "/taxa/search?" + urllib.parse.urlencode({
+                "searchString": text, "searchFields": "Both",
+                "pageSize": DYNTAXA_PAGE_SIZE, "page": page})
+            self._search_memo[k] = _request(url, self.api_key, timeout=60, what="Dyntaxa")
+        return self._search_memo[k]
+
+    def _parents(self, taxon_id):
+        if taxon_id not in self._parents_memo:
+            d = _request("{}/taxa/{}/parentids".format(DYNTAXA_API, taxon_id),
+                         self.api_key, timeout=60, what="Dyntaxa")
+            self._parents_memo[taxon_id] = set(d["taxonIds"])
+        return self._parents_memo[taxon_id]
+
+    def _exact(self, text):
+        """Accepterade taxa som har exakt detta namn."""
+        key = _fold(text)
+        hits = {}
+        for page in range(1, DYNTAXA_MAX_PAGES + 1):
+            d = self._search(text, page)
+            for t in d["data"]:
+                if t["status"]["value"] == "Accepted" and any(
+                        _fold(n["name"]) == key for n in t["names"]):
+                    hits[t["taxonId"]] = t
+            if hits or page >= d["totalNrOfPages"]:
+                break
+        return list(hits.values())
+
+    def _species_over_subspecies(self, taxa):
+        """Arten när alla taxa är arten och dess underarter eller varieteter, annars None."""
+        species = [t for t in taxa if t["category"]["value"] == "Species"]
+        if len(species) == 1:
+            sid = species[0]["taxonId"]
+            if all(t["taxonId"] == sid or sid in self._parents(t["taxonId"]) for t in taxa):
+                return species[0]
+        return None
+
+    def _nearest(self, text):
+        """(taxon, matchat namn, likhet) eller NoMatch med orsaken."""
+        q = _fold(text)
+        best = {}
+        ranked = []
+        tried = set()
+        for k in (max(4, len(q) // 2), max(4, len(q) // 3)):
+            if k >= len(q):
+                continue
+            for frag in (text[:k], text[-k:]):
+                if frag in tried:
+                    continue
+                tried.add(frag)
+                for t in self._search(frag)["data"]:
+                    if t["status"]["value"] != "Accepted":
+                        continue
+                    for n in t["names"]:
+                        if n["category"]["value"] not in ("SwedishName", "ScientificName"):
+                            continue
+                        r = difflib.SequenceMatcher(None, q, _fold(n["name"])).ratio()
+                        if r > best.get(t["taxonId"], (0,))[0]:
+                            best[t["taxonId"]] = (r, t, n["name"])
+            ranked = sorted(best.values(), key=lambda x: -x[0])
+            if ranked and ranked[0][0] >= self.min_similarity:
+                break
+        if not ranked or ranked[0][0] < self.min_similarity:
+            raise NoMatch("ingen träff i Dyntaxa" + (
+                " (närmast: {} {:.0f} %)".format(ranked[0][2], ranked[0][0] * 100)
+                if ranked else ""))
+        r, t, name = ranked[0]
+        tied = [x[1] for x in ranked if r - x[0] < DYNTAXA_AMBIGUITY_MARGIN]
+        if len(tied) > 1:
+            t = self._species_over_subspecies(tied)
+            if t is None:
+                raise NoMatch("flera taxa är lika nära: " + " och ".join(
+                    _taxon_label(x) for x in tied[:3]))
+        return t, name, r
+
+    def resolve(self, name):
+        """(taxonId, etikett, likhet) för ett namn; likhet 1.0 vid exakt träff.
+        NoMatch med orsaken när namnet inte kan matchas säkert."""
+        text = _clean_name(name)
+        if not text:
+            raise NoMatch("namnet är tomt efter rensning")
+        hits = self._exact(text)
+        if len(hits) == 1:
+            return hits[0]["taxonId"], _taxon_label(hits[0]), 1.0
+        if hits:
+            key = _fold(text)
+            rec = [t for t in hits if any(_fold(n["name"]) == key and n["isRecommended"]
+                                          for n in t["names"])]
+            t = rec[0] if len(rec) == 1 else self._species_over_subspecies(hits)
+            if t is None:
+                raise NoMatch("namnet matchar flera taxa: " +
+                              ", ".join(_taxon_label(h) for h in hits[:5]) +
+                              ". Ange taxon-id i stället")
+            return t["taxonId"], _taxon_label(t), 1.0
+        t, _, sim = self._nearest(text)
+        return t["taxonId"], _taxon_label(t), sim
+
+
+def _split_taxa(text):
+    """(taxon-id, namn) ur fritextrutan. Komma, semikolon, tabb och radbrytning
+    avgränsar. En post med bara siffror är taxon-id (flera id får också
+    avgränsas med blanksteg, som tidigare); allt annat är ett artnamn."""
+    ids, names = [], []
+    for token in re.split(r"[,;\t\r\n]+", text or ""):
+        token = " ".join(token.split())
+        if not token:
+            continue
+        if _ID_TOKEN.match(token):
+            ids.extend(int(x) for x in token.split())
+        elif token not in names:
+            names.append(token)
+    return ids, names
+
+
+def _resolve_taxa(text, api_key, messages):
+    """Taxon-id för fritextrutan, där artnamn slås upp i Dyntaxa. Varje namn
+    loggas med sin träff; närmaste träff varnas om så att den kan kontrolleras.
+    Ett namn som inte kan matchas stoppar körningen, eftersom en sökning utan
+    det taxonet annars skulle se ut att lyckas."""
+    ids, names = _split_taxa(text)
+    if not names:
+        return ids
+    arcpy.SetProgressor("step", "Slår upp artnamn i Dyntaxa...", 0, len(names), 1)
+    _log(messages, "Slår upp {} artnamn i Dyntaxa:".format(len(names)))
+    dyntaxa = Dyntaxa(api_key)
+    failed = []
+    for i, name in enumerate(names, 1):
+        arcpy.SetProgressorLabel("Slår upp artnamn {} av {}: {}".format(i, len(names), name))
+        try:
+            taxon_id, label, sim = dyntaxa.resolve(name)
+        except NoMatch as exc:
+            failed.append("{}: {}".format(name, exc))
+        else:
+            if sim >= 1.0:
+                _log(messages, "  {} -> {} ({})".format(name, taxon_id, label))
+            else:
+                _warn(messages, "  {} -> {} ({}), närmaste träff {:.0f} %. Kontrollera att "
+                                "det är rätt taxon.".format(name, taxon_id, label, sim * 100))
+            if taxon_id not in ids:
+                ids.append(taxon_id)
+        arcpy.SetProgressorPosition(i)
+    arcpy.ResetProgressor()
+    if failed:
+        raise ValueError(
+            "{} av {} artnamn kunde inte matchas i Dyntaxa. Rätta stavningen eller ange "
+            "taxon-id:\n  {}".format(len(failed), len(names), "\n  ".join(failed)))
+    return ids
 
 
 # =============================================================================
@@ -1826,26 +2039,6 @@ P_OUT_SR, P_MAX_RECORDS = _IX["out_sr"], _IX["max_records"]
 FIRST_SAVED, LAST_SAVED = P_TAXON_IDS, P_MAX_RECORDS
 
 
-def _parse_taxon_ids(text):
-    """Taxon-id ur en fritextruta. Komma, semikolon, blanksteg och radbrytning
-    fungerar alla som avgränsare, så att en urklippt lista kan klistras in."""
-    if not text:
-        return []
-    cleaned = text.replace(",", " ").replace(";", " ").replace("\n", " ").replace("\t", " ")
-    ids = []
-    bad = []
-    for token in cleaned.split():
-        try:
-            ids.append(int(token))
-        except ValueError:
-            bad.append(token)
-    if bad:
-        raise ValueError(
-            "Dessa taxon-id kunde inte tolkas som heltal: {}".format(", ".join(bad[:10]))
-        )
-    return ids
-
-
 def _collect(parameters):
     """Läs dialogen och returnera argumenten till build_filter."""
     area_type = parameters[P_AREA_TYPE].valueAsText
@@ -1876,7 +2069,6 @@ def _collect(parameters):
                 break
 
     return dict(
-        taxon_ids=_parse_taxon_ids(parameters[P_TAXON_IDS].valueAsText),
         include_underlying=bool(parameters[P_UNDERLYING].value),
         only_species=bool(parameters[P_ONLY_SPECIES].value),
         redlist_categories=_codes_for(REDLIST, _clean_multi(parameters[P_REDLIST])),
@@ -1989,6 +2181,8 @@ def _run(parameters, messages):
                 parameters[P_PRESET].valueAsText))
 
     arguments = _collect(parameters)
+    arguments["taxon_ids"] = _resolve_taxa(parameters[P_TAXON_IDS].valueAsText,
+                                           api_key, messages)
     arguments["geometries"] = _aoi_geometries(parameters, messages)
     search_filter = build_filter(**arguments)
 
@@ -2147,7 +2341,7 @@ class SokIFynddata:
 
         # -- 1. Taxa --
         cat = "1. Taxa"
-        taxon_ids = parameter("taxon_ids", "Taxon-id (ett eller flera)",
+        taxon_ids = parameter("taxon_ids", "Taxa (artnamn eller taxon-id)",
                               "GPString", category=cat)
         # Flerradig textruta, annars tappar Pro radbrytningarna när en kolumn
         # klistras in från Excel och id:na smälter ihop till ett enda tal.
@@ -2365,12 +2559,6 @@ class SokIFynddata:
         if parameters[P_MAX_RECORDS].value is not None and parameters[P_MAX_RECORDS].value < 1:
             parameters[P_MAX_RECORDS].setErrorMessage(
                 "Max antal poster måste vara minst 1.")
-
-        if parameters[P_TAXON_IDS].valueAsText:
-            try:
-                _parse_taxon_ids(parameters[P_TAXON_IDS].valueAsText)
-            except ValueError as exc:
-                parameters[P_TAXON_IDS].setErrorMessage(str(exc))
 
         if parameters[P_AREA_NAMES].value and not parameters[P_AREA_TYPE].valueAsText:
             parameters[P_AREA_NAMES].setErrorMessage(

@@ -42,7 +42,7 @@ Kör sökningen och skapar featureklassen. Parametrarna är grupperade i kategor
 | Förinställningar | Använd förinställning | Läser in sparade inställningar |
 | Förinställningar | Spara inställningarna som | Sparar allt utom utdata och API-nyckel |
 | Förinställningar | Ta bort vald förinställning | |
-| 1. Taxa | Taxon-id | Ett eller flera, avgränsade med komma, semikolon, blanksteg eller radbrytning |
+| 1. Taxa | Taxa (artnamn eller taxon-id) | Namn och id blandat, avgränsade med komma, semikolon eller radbrytning, se nedan |
 | 1. Taxa | Inkludera underliggande taxa | |
 | 1. Taxa | Inkludera endast arter | |
 | 1. Taxa | Rödlistekategorier | RE, CR, EN, VU, NT, DD, LC, NA, NE |
@@ -83,6 +83,16 @@ i WGS84, skrivs i meddelandena. Ett polygonlager utan koordinatsystem avbryter k
 stället för att söka på fel plats.
 
 Från skript accepteras även den äldre etiketten `Polygoner i ett lager` för Polygoner.
+
+Taxa anges som artnamn, Dyntaxa-id eller båda blandat, till exempel
+`utter, Pulsatilla sp., 100084`. Svenska och vetenskapliga namn och synonymer fungerar, med
+eller utan auktor, och ett namn på `sp.` ger släktet. Namnen slås upp i Dyntaxa när verktyget
+körs, med samma API-nyckel (SOS-nyckeln fungerar mot Dyntaxa), och varje träff skrivs i
+meddelandena. Ett felstavat namn får närmaste träff om den är minst 85 % lik och inget annat
+taxon ligger lika nära, och ger då en varning (`backsipa -> Pulsatilla vulgaris (backsippa)`).
+Ett namn som matchar flera taxa eller inget alls stoppar körningen, så att sökningen aldrig
+tyst saknar ett taxon; ange då taxon-id. Blanksteg avgränsar inte längre namn, men en rad med
+bara id (`100077 100084`) tolkas som förut.
 
 ### Uppdatera referenslistor
 
